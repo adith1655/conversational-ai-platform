@@ -46,14 +46,19 @@ _photos_dir = _root / "photos"
 if _photos_dir.is_dir():
     app.mount("/gallery", StaticFiles(directory=_photos_dir), name="gallery")
 
-# ── Root health/info ──────────────────────────────────────────────
-@app.get("/", tags=["info"])
-async def root():
+# ── Health/info ───────────────────────────────────────────────────
+@app.get("/api/info", tags=["info"])
+async def info():
     return {
-        "service": "Green Grass Heritage — API",
+        "service": "Green Grass Heritage",
         "version": "2.0.0",
         "status":  "running",
         "docs":    "/docs",
         "health":  "/api/v1/health",
-        "note":    "Frontend is served separately on port 3000.",
     }
+
+# ── Serve the website (must be mounted last so API routes win) ────
+_frontend_dir = _root / "frontend"
+
+if _frontend_dir.is_dir():
+    app.mount("/", StaticFiles(directory=_frontend_dir, html=True), name="frontend")

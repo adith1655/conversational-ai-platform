@@ -4,6 +4,6 @@
  * In development, the backend runs on localhost:8000.
  */
 const CONFIG = {
-  API_BASE:   "http://localhost:8000",
-  PHOTO_BASE: "http://localhost:8000/gallery",
+  API_BASE:   "",
+  PHOTO_BASE: "/gallery",
 };
