@@ -1,7 +1,16 @@
 """LLM client: supports Gemini, Ollama, and OpenAI-compatible APIs."""
+import asyncio
+import logging
 import httpx
 from typing import Any
 from src.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+# Errors worth retrying: rate limit, server errors, overload
+_TRANSIENT_CODES = {408, 429, 500, 502, 503, 504}
+_RETRIES_PER_MODEL = 3          # attempts on each model
+_BACKOFF_SECONDS = (1.0, 2.5)   # waits between attempts
 
 
 class LLMClient:
@@ -18,6 +27,10 @@ class LLMClient:
         self._api_key = settings.llm_api_key
         self._base_url = settings.llm_base_url
         self._model = settings.llm_model
+        self._fallback_models = [
+            m.strip() for m in settings.llm_fallback_models.split(",")
+            if m.strip() and m.strip() != settings.llm_model
+        ]
 
         # Lazy-load Gemini SDK only if needed
         self._gemini_client = None
@@ -71,10 +84,10 @@ class LLMClient:
         import asyncio
         loop = asyncio.get_event_loop()
 
-        def _generate():
+        def _generate(model: str):
             # Ensure model name has correct format (models/model-name)
-            model_name = self._model if self._model.startswith("models/") else f"models/{self._model}"
-            
+            model_name = model if model.startswith("models/") else f"models/{model}"
+
             response = self._gemini_client.models.generate_content(
                 model=model_name,
                 contents=gemini_contents,
@@ -86,7 +99,24 @@ class LLMClient:
             )
             return response.text
 
-        return await loop.run_in_executor(None, _generate)
+        last_error: Exception | None = None
+        for model in [self._model, *self._fallback_models]:
+            for attempt in range(_RETRIES_PER_MODEL):
+                try:
+                    return await loop.run_in_executor(None, _generate, model)
+                except Exception as e:
+                    last_error = e
+                    code = getattr(e, "code", None)
+                    if code in (401, 403):
+                        raise  # bad/missing key: other models will not help
+                    if code in _TRANSIENT_CODES and attempt < _RETRIES_PER_MODEL - 1:
+                        wait = _BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)]
+                        logger.warning("Gemini %s error on %s, retrying in %.1fs", code, model, wait)
+                        await asyncio.sleep(wait)
+                        continue
+                    logger.warning("Gemini model %s failed (%s), trying next model", model, code)
+                    break  # model gone (404) or retries used up: move to the next model
+        raise last_error  # type: ignore[misc]
 
     async def _chat_openai_compatible(
         self, messages: list[dict[str, str]], max_tokens: int, temperature: float

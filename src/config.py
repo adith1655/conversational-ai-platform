@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     # Model name
     llm_model: str = "gemini-1.5-flash"  # gemini-1.5-flash, gemini-1.5-pro, llama3.2, gpt-4, etc.
     
+    # Comma-separated fallback models, tried in order if the main model keeps failing
+    llm_fallback_models: str = "gemini-3.8-flash-lite"
+
     # Base URL (only for OpenAI-compatible APIs like Ollama)
     llm_base_url: str = "http://localhost:11434/v1"
 
