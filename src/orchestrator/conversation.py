@@ -1,4 +1,5 @@
 """Conversation orchestrator: coordinates memory, LLM, and live booking context."""
+import re
 from datetime import date, timedelta
 
 from src.memory import ConversationBuffer
@@ -62,6 +63,24 @@ class ConversationOrchestrator:
         "4. Guide them to the 'Book a Room' tab for instant confirmation, or say the team will "
         "call within 2 hours if they prefer phone booking at +91 7057999599.\n\n"
 
+        "🚫 NEVER MAKE THINGS UP:\n"
+        "Only use facts written in this prompt or in the LIVE data sections. "
+        "If you do not know something (a price, policy, offer, discount, room feature, event, "
+        "availability, or anything not listed here), do NOT guess or invent it. Say plainly that you "
+        "don't have that detail, and offer to pass the question to the resort manager or give the "
+        "resort number +91 7057999599.\n\n"
+
+        "🙋 TALKING TO A REAL PERSON:\n"
+        "If the guest asks to speak to a real person, a human, staff, or the manager, reply that you will "
+        "pass on their details to the resort manager, who will call them back as soon as possible. "
+        "If you do not yet have their name and phone number, ask for both first. "
+        "Do not promise anything else, such as a specific time.\n\n"
+
+        "📅 DATES:\n"
+        "Never offer or confirm a stay in the past. Use the TODAY line and any DATE CHECK notes "
+        "added below; if a date is before today, tell the guest it has already passed and ask for a "
+        "future date. Never state availability for a date unless the DATE CHECK note gives it.\n\n"
+
         "⚠️ SCOPE — ONLY answer questions about Green Grass Heritage. "
         "For off-topic questions, politely redirect: "
         "'I'm here specifically to help with Green Grass Heritage bookings and information. "
@@ -113,10 +132,87 @@ class ConversationOrchestrator:
         except Exception:
             return "(Live availability unavailable — direct guests to the Book a Room tab)"
 
+    _MONTHS = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+    }
+
+    @classmethod
+    def _extract_dates(cls, text: str, today: date) -> list[date]:
+        """Find dates in a message: 2026-07-01, 01/07/2026, '1 july 2026', 'july 1st'."""
+        found: list[date] = []
+        t = text.lower()
+
+        def add(y, m, d):
+            try:
+                found.append(date(int(y), int(m), int(d)))
+            except ValueError:
+                pass
+
+        def with_year(m, d, y):
+            if y:
+                return int(y)
+            guess = date(today.year, m, d) if d <= 31 else None
+            return today.year + (1 if guess and guess < today else 0)
+
+        for y, m, d in re.findall(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", t):
+            add(y, m, d)
+        for d, m, y in re.findall(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b", t):
+            add(y, m, d)  # day first (Indian format)
+        mon = r"(jan|feb|mar|apr|may|jun|jul|aug|sept|sep|oct|nov|dec)[a-z]*"
+        for d, m, y in re.findall(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{mon}\.?(?:,?\s*(\d{{4}}))?", t):
+            mm = cls._MONTHS[m]
+            add(with_year(mm, int(d), y), mm, d)
+        for m, d, y in re.findall(rf"\b{mon}\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s*(\d{{4}}))?\b", t):
+            mm = cls._MONTHS[m]
+            add(with_year(mm, int(d), y), mm, d)
+        return sorted(set(found))
+
+    @classmethod
+    def _date_context(cls, user_message: str) -> str:
+        """Per-message note: today's date, plus a real availability check for dates the guest typed."""
+        today = date.today()
+        lines = [f"TODAY is {today.strftime('%A')}, {today.isoformat()} (use this, never guess the date)."]
+        dates = cls._extract_dates(user_message, today)[:2]
+        if not dates:
+            return "\n".join(lines)
+        try:
+            from src.bookings import booking_store
+        except Exception:
+            booking_store = None
+        for d in dates:
+            if d < today:
+                lines.append(
+                    f"DATE CHECK: {d.isoformat()} is in the PAST. Tell the guest it has already passed "
+                    "and ask for a future date. Do not give availability for it."
+                )
+                continue
+            if booking_store is None:
+                continue
+            try:
+                avail = booking_store.get_availability(
+                    d.isoformat(), (d + timedelta(days=1)).isoformat()
+                )
+                parts = [
+                    f"{rt}: FULLY BOOKED" if i["locked"] else f"{rt}: {i['available']}/{i['total']} available"
+                    for rt, i in avail.items()
+                ]
+                lines.append(f"DATE CHECK: one night from {d.isoformat()} -> " + " | ".join(parts))
+            except Exception:
+                pass
+        return "\n".join(lines)
+
     async def respond(self, user_message: str) -> str:
         """Append user message, call LLM with full context, return reply."""
         self._buffer.add_user_message(user_message)
         messages = self._buffer.get_messages_for_llm()
+
+        # Fresh date info every message (sessions can outlive a day)
+        note = self._date_context(user_message)
+        if messages and messages[0]["role"] == "system":
+            messages[0] = {"role": "system", "content": messages[0]["content"] + "\n\n" + note}
+        else:
+            messages.insert(0, {"role": "system", "content": note})
 
         reply = await self._llm.chat(messages)
 
